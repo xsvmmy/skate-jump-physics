@@ -4,8 +4,9 @@ Per frame:
 - the skeleton (dim), with the three body lines the rotation counter measures highlighted:
   shoulder line (yellow), hip line (magenta), head direction = nose minus shoulder midpoint
   (cyan);
-- during each detected flight: a gauge whose needle turns at the fitted spin rate and the
-  number of turns completed in the air so far;
+- during each detected flight: a top-down dial (camera at the bottom) whose needle starts at
+  the skater's measured facing at takeoff (green tick) and ends at the measured facing at
+  landing (red tick), going round the number of whole turns closest to the spin fit;
 - a small live chart of the squared shoulder width (the swap-proof signal; it peaks twice per
   turn) with the fitted wave;
 - a result card (element, jump type with probability, rotations with confidence) from 1 s
@@ -111,15 +112,80 @@ def _fit_wave(ts: np.ndarray, ys: np.ndarray, rate: float):
     return lambda t: coef[0] + coef[1] * np.cos(w * t) + coef[2] * np.sin(w * t)
 
 
+# Facing direction (yaw) from 2D pose, used to orient the dial.
+# Convention (same as the jump-type model's rotation_direction): with dx = x_right - x_left of
+# the shoulders and n = nose x minus the shoulder midpoint x, each scaled by its typical size,
+# theta = atan2(n, dx): 0 = facing away from the camera, pi/2 = facing image right, pi = facing
+# the camera, -pi/2 = facing image left. A counter-clockwise skater (seen from above) has
+# theta decreasing.
+FACING_WINDOW_S = 0.12  # frames averaged at takeoff / landing
+SCALE_WINDOW_S = 1.0  # frames used to measure the typical shoulder width / nose offset
+
+
+def _facing_parts(p: PoseFrame, aspect: float):
+    k = p.keypoints
+    ls, rs, nose = k.get("left_shoulder"), k.get("right_shoulder"), k.get("nose")
+    if not ls or not rs or not nose or min(ls[2], rs[2], nose[2]) < MIN_VIS:
+        return None
+    dx = (rs[0] - ls[0]) * aspect
+    n = (nose[0] - (rs[0] + ls[0]) / 2) * aspect
+    return dx, n
+
+
+def _facing(poses, t0: float, t1: float, aspect: float, W: float, N: float):
+    """Circular mean facing angle over [t0, t1], or None if not measurable."""
+    vecs = []
+    for p in poses:
+        if t0 <= p.timestamp_s <= t1:
+            parts = _facing_parts(p, aspect)
+            if parts:
+                th = math.atan2(parts[1] / N, parts[0] / W)
+                vecs.append((math.cos(th), math.sin(th)))
+    if not vecs:
+        return None
+    c, s_ = np.mean(vecs, axis=0)
+    if math.hypot(c, s_) < 0.5:  # the frames disagree: don't pretend
+        return None
+    return math.atan2(s_, c)
+
+
 class _JumpView:
     def __init__(self, j, poses, aspect):
         self.j = j
         ev = j.event
         self.t0, self.t1 = ev.takeoff_s, ev.landing_s
         self.rate = j.rotation.rate_rev_s if math.isfinite(j.rotation.rate_rev_s) else 0.0
-        self.sign = -1.0 if j.clockwise else 1.0
+        # Counter-clockwise (the usual direction, and the default when unknown): theta falls.
+        self.dtheta_sign = 1.0 if j.clockwise else -1.0
         self.ts, self.ys = _shoulder_signal(poses, self.t0, self.t1, aspect)
         self.wave = _fit_wave(self.ts, self.ys, self.rate)
+        parts = [
+            _facing_parts(p, aspect)
+            for p in poses
+            if self.t0 - SCALE_WINDOW_S <= p.timestamp_s <= self.t1 + SCALE_WINDOW_S
+        ]
+        parts = [q for q in parts if q]
+        W = float(np.percentile([abs(q[0]) for q in parts], 90)) if parts else 0.0
+        N = float(np.percentile([abs(q[1]) for q in parts], 90)) if parts else 0.0
+        self.theta_takeoff = self.theta_landing = None
+        if W > 0 and N > 0:
+            self.theta_takeoff = _facing(poses, self.t0 - FACING_WINDOW_S, self.t0, aspect, W, N)
+            self.theta_landing = _facing(poses, self.t1, self.t1 + FACING_WINDOW_S, aspect, W, N)
+        # Needle sweep from the takeoff facing to the landing facing. The angle past the last
+        # whole turn comes from the two measured directions; the number of whole turns is the
+        # one that brings the sweep closest to the spin fit's air turns. Without both
+        # directions the needle simply turns at the fitted rate.
+        fitted = 2 * math.pi * self.rate * (self.t1 - self.t0)
+        self.sweep = self.dtheta_sign * fitted
+        if self.theta_takeoff is not None and self.theta_landing is not None:
+            delta = ((self.theta_landing - self.theta_takeoff) * self.dtheta_sign) % (2 * math.pi)
+            k = max(0, round((fitted - delta) / (2 * math.pi)))
+            self.sweep = self.dtheta_sign * (k * 2 * math.pi + delta)
+
+
+def _dial_point(c, r, theta):
+    """Top-down dial, camera at the bottom: facing the camera points down."""
+    return (round(c[0] + r * math.sin(theta)), round(c[1] - r * math.cos(theta)))
 
 
 def _gauge(img, view: _JumpView, t: float, scale: float) -> None:
@@ -127,13 +193,50 @@ def _gauge(img, view: _JumpView, t: float, scale: float) -> None:
     r = round(55 * scale)
     c = (w - r - round(20 * scale), r + round(20 * scale))
     cv2.circle(img, c, r + 6, (0, 0, 0), -1, cv2.LINE_AA)
-    cv2.circle(img, c, r, WHITE, 2, cv2.LINE_AA)
-    turns = view.rate * min(max(t - view.t0, 0.0), view.t1 - view.t0)
-    ang = 2 * math.pi * turns * view.sign - math.pi / 2
-    tip = (round(c[0] + r * 0.9 * math.cos(ang)), round(c[1] + r * 0.9 * math.sin(ang)))
-    cv2.line(img, c, tip, SHOULDER, 3, cv2.LINE_AA)
-    _text(img, f"{turns:.1f} turns", (c[0] - r, c[1] + r + round(28 * scale)), 0.6 * scale)
-    _text(img, "in the air", (c[0] - r, c[1] + r + round(52 * scale)), 0.5 * scale, DIM)
+    cv2.circle(img, c, r, DIM, 1, cv2.LINE_AA)
+    # camera marker at the bottom of the dial
+    cam = (c[0], c[1] + r + 2)
+    cv2.rectangle(img, (cam[0] - 7, cam[1] - 4), (cam[0] + 7, cam[1] + 4), WHITE, -1)
+    oriented = view.theta_takeoff is not None
+    start = view.theta_takeoff if oriented else math.pi  # unknown: start facing the camera
+    frac = min(max((t - view.t0) / max(view.t1 - view.t0, 1e-6), 0.0), 1.0)
+    turns = abs(view.sweep) * frac / (2 * math.pi)
+    theta = start + view.sweep * frac
+    # trail from the takeoff direction to the needle (at most one full circle shown)
+    steps = max(2, int(min(turns, 1.0) * 60))
+    span = view.dtheta_sign * 2 * math.pi * min(turns, 1.0)
+    trail = [_dial_point(c, r * 0.75, theta - span + span * k / (steps - 1)) for k in range(steps)]
+    if turns > 0:
+        cv2.polylines(
+            img, [np.array(trail).reshape(-1, 1, 2)], False, (0, 120, 160), 3, cv2.LINE_AA
+        )
+    if oriented:
+        cv2.line(
+            img, _dial_point(c, r * 0.8, start), _dial_point(c, r, start), GREEN, 4, cv2.LINE_AA
+        )
+    if view.theta_landing is not None and t >= view.t1:
+        tl = view.theta_landing
+        cv2.line(
+            img, _dial_point(c, r * 0.8, tl), _dial_point(c, r, tl), (60, 60, 255), 4, cv2.LINE_AA
+        )
+    cv2.line(img, c, _dial_point(c, r * 0.9, theta), SHOULDER, 3, cv2.LINE_AA)
+    cv2.circle(img, c, 4, SHOULDER, -1, cv2.LINE_AA)
+    y = c[1] + r + round(30 * scale)
+    y += _text(img, f"facing turned {turns:.1f}", (c[0] - r - round(40 * scale), y), 0.55 * scale)
+    if oriented:
+        y += _text(
+            img, "green: takeoff facing", (c[0] - r - round(40 * scale), y), 0.42 * scale, GREEN
+        )
+        if view.theta_landing is not None and t >= view.t1:
+            _text(
+                img,
+                "red: landing facing",
+                (c[0] - r - round(40 * scale), y),
+                0.42 * scale,
+                (60, 60, 255),
+            )
+    else:
+        _text(img, "takeoff facing unclear", (c[0] - r - round(40 * scale), y), 0.42 * scale, DIM)
 
 
 def _chart(img, view: _JumpView, t: float, scale: float) -> None:
