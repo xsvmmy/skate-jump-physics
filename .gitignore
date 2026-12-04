@@ -1,0 +1,16 @@
+# Your videos and results stay local
+videos/*
+!videos/.gitkeep
+outputs/*
+!outputs/.gitkeep
+# Pose model is downloaded on first run (~30 MB)
+models/*.task
+models/*.part
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+._*
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
