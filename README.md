@@ -34,9 +34,9 @@ The first analysis downloads the MediaPipe pose model (~30 MB) into `models/`.
 Example output:
 
 ```
-Analysing 2A_example.mp4 ...
+Analysing example.mp4 ...
 
-2A_example.mp4  (23 s)
+example.mp4  (23 s)
   elements: 2A
   jump 1 at 3.63s: 2A       type Axel (100%)               rotations 2 (confidence 95%)
 ```
