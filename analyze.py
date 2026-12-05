@@ -82,7 +82,22 @@ def analyze_one(video: Path, out_dir: Path, model, args) -> dict:
             print(f"\r    pose: frame {n}/{total}", end="", flush=True)
 
     result = analyze_video(video, progress=progress, end_s=MAX_ANALYSIS_S, timestamps=mode)
-    print("\r" + " " * 40 + "\r", end="")
+    followed = False
+    if not result.jumps:
+        # The whole-frame tracker can lock onto the wrong thing (e.g. something in the
+        # background before the skater enters a wide phone shot). Look again, finding the
+        # skater first and following them. Only used as a fallback: the models were tuned on
+        # whole-frame poses, which work best when they find the jump.
+        from jump_phys.pose import MediaPipePoseEstimator
+
+        print("\r    no jump found; looking again, following the skater", end="", flush=True)
+        with MediaPipePoseEstimator(follow_skater=True) as est:
+            retry = analyze_video(
+                video, estimator=est, progress=progress, end_s=MAX_ANALYSIS_S, timestamps=mode
+            )
+        if retry.jumps:
+            result, followed = retry, True
+    print("\r" + " " * 60 + "\r", end="")
     aspect = info.width / info.height if info.width and info.height else 16 / 9
     report = build_report(
         result.poses,
@@ -95,6 +110,12 @@ def analyze_one(video: Path, out_dir: Path, model, args) -> dict:
     out = report_to_dict(report)
     if mode == "container":
         out["warnings"].append("Variable frame rate video: the video's own frame times were used.")
+    if followed:
+        out["warnings"].append(
+            "Found only by following the skater (the whole-frame tracker missed the jump); "
+            "results are less certain."
+        )
+    out["pose_mode"] = "follow_skater" if followed else "whole_frame"
     if info.duration_s <= 0 or info.duration_s > MAX_ANALYSIS_S:
         out["warnings"].append(f"Only the first {MAX_ANALYSIS_S:.0f} s were analysed.")
     out.update(
