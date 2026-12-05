@@ -87,7 +87,9 @@ Call marks (`q`, `<`, `<<`, `e`, `!`) are **not** available yet.
 5. **Confidence:** each answer is committed only when its confidence is at least 50%;
    otherwise both candidates are shown.
 
-See [MODEL_CARD.md](MODEL_CARD.md) for where it has been tested and how accurate it is.
+See [PHYSICS.md](PHYSICS.md) for a detailed walk-through of how jumps and rotations are
+detected, and [MODEL_CARD.md](MODEL_CARD.md) for where it has been tested and how accurate it
+is.
 
 ## Tests
 
